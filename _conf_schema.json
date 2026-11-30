@@ -84,5 +84,74 @@
       "type": "list",
       "hint": "触发时从列表中选择随意一个排行榜执行, 可选范围：今日色图， 今日ai色图, 今日排行榜, 今日ai图",
       "default": ["今日色图", "今日ai色图", "今日排行榜", "今日ai图"]
+  },
+  "enable_ranking_schedule": {
+      "description": "启用排行榜定时推送",
+      "type": "bool",
+      "hint": "开启后按 ranking_schedule_tasks 里的 cron 定时向指定会话推送排行榜。配置由管理员在面板修改。",
+      "default": false
+  },
+  "ranking_schedule_tasks": {
+      "description": "排行榜定时任务",
+      "type": "template_list",
+      "hint": "每条是一个定时任务，同一排行榜可以添加多条（不同 cron、数量或目标群）。目标会话填完整 UMO（如 qq:group:123456），在群里发 /pid_config 可查看当前会话 UMO。cron 为 5 字段：分 时 日 月 周。",
+      "default": [
+          {
+              "mode": "day",
+              "cron": "0 9 * * *",
+              "count": 5,
+              "sessions": [],
+              "enabled": false
+          }
+      ],
+      "templates": {
+          "default": {
+              "name": "定时任务",
+              "items": {
+                  "mode": {
+                      "description": "排行榜类型",
+                      "type": "string",
+                      "hint": "要定时推送的排行榜。同一个类型可以配置多条任务。",
+                      "default": "day",
+                      "options": [
+                          "day", "week", "month", "day_male", "day_female",
+                          "week_original", "week_rookie", "day_manga",
+                          "day_r18", "day_male_r18", "day_female_r18",
+                          "week_r18", "week_r18g", "day_ai",
+                          "day_r18_ai", "week_r18_ai"
+                      ]
+                  },
+                  "cron": {
+                      "description": "Cron 表达式",
+                      "type": "string",
+                      "hint": "5 字段：分 时 日 月 周。例：0 9 * * * 每天 09:00；*/30 * * * * 每 30 分钟；0 9 * * 1 每周一 09:00（0 和 7 都表示周日）。",
+                      "default": "0 9 * * *"
+                  },
+                  "count": {
+                      "description": "推送作品数量",
+                      "type": "int",
+                      "hint": "每次推送前几名，范围 1-10。",
+                      "default": 5,
+                      "slider": {
+                          "min": 1,
+                          "max": 10,
+                          "step": 1
+                      }
+                  },
+                  "sessions": {
+                      "description": "目标会话 UMO",
+                      "type": "list",
+                      "hint": "完整 UMO，如 qq:group:123456；留空则该任务不推送任何会话。发 /pid_config 可查看当前会话 UMO。",
+                      "default": []
+                  },
+                  "enabled": {
+                      "description": "启用此任务",
+                      "type": "bool",
+                      "hint": "关闭后该任务不参与定时推送。",
+                      "default": true
+                  }
+              }
+          }
+      }
   }
 }

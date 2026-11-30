@@ -1,4 +1,4 @@
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from typing import Any, List
 from pathlib import Path
 import aiohttp
@@ -21,6 +21,7 @@ from pixivpy3 import AppPixivAPI
 import img2pdf
 
 from .subscription import SubscriptionCenter, SubscriptionData
+from .ranking_schedule import RankingTask, cron_matches, parse_ranking_tasks
 
 # 排行榜模式白名单，与 README / /pid_help 保持一致。
 # 注意 pixivpy3 的 _MODE 类型别名已过时（不含 day_ai 系列），
@@ -169,6 +170,7 @@ PLUGIN_COMMAND_NAMES = frozenset(
         "刷新订阅",
         "pid_help",
         "pid_config",
+        "pid_rank_task",
     }
 )
 
@@ -299,6 +301,12 @@ CACHE_CHECK_INTERVAL_SECONDS = 300
 # 比这更新的文件/目录不参与清理：正在下载的图片、刚打包好还没发出去的 PDF
 # 都落在窗口内，避免删掉正在使用的文件
 CACHE_MIN_AGE_SECONDS = 600
+
+# 排行榜定时推送：每 30 秒检查一次 cron；同一会话相邻两条消息之间的间隔（秒）
+RANKING_SCHEDULE_TICK_SECONDS = 30
+RANKING_SCHEDULE_PUSH_INTERVAL = 1
+# 事件循环被同步 API 卡住后，最多补扫这么久之前的漏触发分钟，避免停机几小时后刷屏
+RANKING_SCHEDULE_MAX_MISFIRE_MINUTES = 60
 
 
 def _file_size(path: Path) -> int:
@@ -468,7 +476,7 @@ def _cleanup_cache_sync(
     return stats
 
 
-@register("pid2pdf", "Joker42S", "根据Pixiv ID下载图片并保存为PDF发送", "1.0.6")
+@register("pid2pdf", "Joker42S", "根据Pixiv ID下载图片并保存为PDF发送", "1.0.7")
 class Pid2PdfPlugin(Star):
     def __init__(self, context: Context, config : dict):
         super().__init__(context)
@@ -491,6 +499,17 @@ class Pid2PdfPlugin(Star):
         self.easter_egg = False
         self.easter_egg_list = []
         self.enable_subscription = False
+        # 排行榜定时推送。配置在启动时读一次：改配置必然重启插件，
+        # 所以不需要每轮再读 config。
+        self.enable_ranking_schedule = False
+        self._ranking_tasks: list = []
+        self._ranking_schedule_task = None
+        self._ranking_active_tasks: set = set()
+        self._ranking_fired: dict = {}          # fingerprint -> "YYYY-MM-DD HH:MM"
+        # 上次检查到的分钟，用于发现事件循环被占用期间的漏触发（misfire）
+        self._ranking_last_check_minute = None
+        self._ranking_push_lock = asyncio.Lock()
+        self._papi_lock = asyncio.Lock()  # 同步 Pixiv API 调用的串行锁
         self.max_update_limit = 10
         self.egg_trigger_time = 0
         self.egg_trigger_record_file = None
@@ -518,6 +537,15 @@ class Pid2PdfPlugin(Star):
             self.easter_egg = _as_bool(self.config.get("easter_egg", False))
             self.easter_egg_list = self.config.get("easter_egg_list") or []
             self.enable_subscription = _as_bool(self.config.get("enable_subscription", False))
+            self.enable_ranking_schedule = _as_bool(
+                self.config.get("enable_ranking_schedule", False)
+            )
+            if self.enable_ranking_schedule:
+                self._ranking_tasks, ranking_warnings = parse_ranking_tasks(
+                    self.config.get("ranking_schedule_tasks"), RANKING_MODES
+                )
+                for warning in ranking_warnings:
+                    logger.warning(f"排行榜定时任务配置告警: {warning}")
             # 注意：schema 里的键名是 max_update_limit，不是 update_limit
             self.max_update_limit = max(1, _as_int(self.config.get("max_update_limit", 10), 10))
             # 缓存上限，单位 MB，0 表示不限制
@@ -573,6 +601,7 @@ class Pid2PdfPlugin(Star):
             # 启动后台缓存清理。AstrBot 官方建议后台任务在 initialize() 里起，
             # Context.register_task 已弃用。这里不 await，避免拖慢插件加载。
             self._start_cache_cleanup()
+            self._start_ranking_schedule()
             logger.info(
                 f"Pid2Pdf插件初始化完成，临时目录: {self.temp_dir}，"
                 f"缓存上限: {'不限制' if self.max_cache_size <= 0 else f'{self.max_cache_size}MB'}"
@@ -1130,20 +1159,30 @@ class Pid2PdfPlugin(Star):
                 logger.error("Pixiv API未初始化")
                 return None
             
-            # 获取排行榜
+            # 获取排行榜。pixivpy3 是同步库，直接调用会阻塞事件循环，
+            # 让 cron 检查循环卡住（misfire）；这里丢到线程里并用锁串行化。
             error_info = ''
-            for i in range(3):
-                try:
-                    result = self.papi.illust_ranking(mode=mode, date=date)
-                except Exception as e:
-                    logger.error(f"获取排行榜数据失败: {e}")
-                    error_info = e
-                    result = None
-                if result and result.illusts:
-                    break
-                else:
+            result = None
+            async with self._papi_lock:
+                for i in range(3):
+                    try:
+                        result = await asyncio.to_thread(
+                            self.papi.illust_ranking, mode=mode, date=date
+                        )
+                    except Exception as e:
+                        logger.error(f"获取排行榜数据失败: {e}")
+                        error_info = e
+                        result = None
+                    if result and result.illusts:
+                        break
                     logger.info("尝试重新登录Pixiv")
-                    self.papi.auth(refresh_token=self.refresh_token)
+                    try:
+                        await asyncio.to_thread(
+                            self.papi.auth, refresh_token=self.refresh_token
+                        )
+                    except Exception as e:
+                        logger.error(f"重新登录Pixiv失败: {e}")
+                        error_info = e
                     await asyncio.sleep(1)
             if result and result.illusts:
                 # 应用AI过滤设置
@@ -1252,6 +1291,242 @@ class Pid2PdfPlugin(Star):
         except Exception as e:
             logger.error(f"发送排行榜结果失败: {e}")
             yield event.plain_result(f"发送结果时出现错误: {str(e)}")
+
+    # ------------------------------------------------------------------
+    # 排行榜定时推送
+    # ------------------------------------------------------------------
+    def _start_ranking_schedule(self) -> None:
+        """启动后台 cron 检查循环。重复调用是安全的。"""
+        if not self.enable_ranking_schedule or not self._ranking_tasks:
+            logger.info("排行榜定时推送未启用或没有有效任务，跳过启动")
+            return
+        if self._ranking_schedule_task is not None and not self._ranking_schedule_task.done():
+            return
+        # 从启动分钟开始对齐，不回放插件启动前的内容
+        self._ranking_last_check_minute = datetime.now().replace(second=0, microsecond=0)
+        self._ranking_schedule_task = asyncio.create_task(self._ranking_schedule_loop())
+        logger.info(
+            f"排行榜定时推送已启动，共 {len(self._ranking_tasks)} 条任务，"
+            f"每 {RANKING_SCHEDULE_TICK_SECONDS} 秒检查一次"
+        )
+
+    async def _ranking_schedule_loop(self) -> None:
+        """轮询 cron；事件循环被占用导致漏触发时按分钟补扫一次。"""
+        try:
+            while True:
+                await asyncio.sleep(RANKING_SCHEDULE_TICK_SECONDS)
+                now = datetime.now().replace(second=0, microsecond=0)
+                last = self._ranking_last_check_minute
+                if last is None:
+                    self._ranking_last_check_minute = now
+                    continue
+                if now <= last:
+                    continue  # 同一分钟内的重复 tick
+
+                # 事件循环被同步调用卡住时 last 可能落后很多分钟。
+                # 只补扫最近 N 分钟，且每条任务最多补一次（取最近一次命中），
+                # 避免机器人停机很久后一次性刷屏。
+                gap = int((now - last).total_seconds() // 60)
+                if gap > RANKING_SCHEDULE_MAX_MISFIRE_MINUTES:
+                    logger.warning(
+                        f"排行榜定时推送落后 {gap} 分钟，只补扫最近 "
+                        f"{RANKING_SCHEDULE_MAX_MISFIRE_MINUTES} 分钟"
+                    )
+                start = max(
+                    last + timedelta(minutes=1),
+                    now - timedelta(minutes=RANKING_SCHEDULE_MAX_MISFIRE_MINUTES - 1),
+                )
+                minutes = []
+                cursor = start
+                while cursor <= now:
+                    minutes.append(cursor)
+                    cursor += timedelta(minutes=1)
+
+                # 先推进检查点，推送失败也不反复补同一批
+                self._ranking_last_check_minute = now
+                cutoff = (
+                    now - timedelta(minutes=RANKING_SCHEDULE_MAX_MISFIRE_MINUTES + 1)
+                ).strftime("%Y-%m-%d %H:%M")
+                self._ranking_fired = {
+                    key: value
+                    for key, value in self._ranking_fired.items()
+                    if value >= cutoff
+                }
+
+                for task in self._ranking_tasks:
+                    if not task.enabled or not task.sessions:
+                        continue
+                    matched = None
+                    for minute in reversed(minutes):
+                        try:
+                            if cron_matches(task.cron, minute):
+                                matched = minute
+                                break
+                        except Exception as e:
+                            logger.warning(f"任务 #{task.index} cron 匹配失败: {e}")
+                            break
+                    if matched is None:
+                        continue
+
+                    stamp = matched.strftime("%Y-%m-%d %H:%M")
+                    if matched != now:
+                        logger.warning(
+                            f"任务 #{task.index} 发生漏触发，补发 {stamp} 的推送"
+                        )
+                    if self._ranking_fired.get(task.fingerprint) == stamp:
+                        continue
+                    self._ranking_fired[task.fingerprint] = stamp
+
+                    push_task = asyncio.create_task(
+                        self._run_ranking_schedule_task(task)
+                    )
+                    self._ranking_active_tasks.add(push_task)
+                    push_task.add_done_callback(self._ranking_active_tasks.discard)
+
+        except asyncio.CancelledError:
+            logger.info("排行榜定时推送检查已停止")
+            raise
+
+    async def _run_ranking_schedule_task(self, task: RankingTask) -> None:
+        """执行一条定时任务：抓一次排行榜，再推送到它配置的所有会话。"""
+        # 串行推送，避免多条任务同时打 Pixiv API
+        async with self._ranking_push_lock:
+            try:
+                mode = task.mode
+                r18_mode = self.config.get("r18_mode", "过滤 R18")
+                if r18_mode == "过滤 R18" and mode in R18_RANKING_MODES:
+                    logger.info(
+                        f"定时任务 #{task.index} 的 {mode} 榜因 R18 过滤策略降级为 day"
+                    )
+                    mode = "day"
+
+                logger.info(
+                    f"开始执行排行榜定时任务 #{task.index}: mode={mode}, "
+                    f"cron={task.cron}, count={task.count}"
+                )
+                ranking_data = await self._get_ranking(mode, None, task.count)
+                if not ranking_data:
+                    logger.warning(
+                        f"定时任务 #{task.index} 获取 {mode} 排行榜失败，跳过推送"
+                    )
+                    return
+
+                chains = await self._build_ranking_chains(ranking_data, mode)
+                label = RANKING_MODE_LABELS.get(mode, mode)
+                header = MessageChain().message(
+                    f"Pixiv {label} 定时推送（前 {len(ranking_data)} 名）"
+                )
+                for session in task.sessions:
+                    try:
+                        await self.context.send_message(session, header)
+                        for chain in chains:
+                            await self.context.send_message(session, chain)
+                            if RANKING_SCHEDULE_PUSH_INTERVAL > 0:
+                                await asyncio.sleep(RANKING_SCHEDULE_PUSH_INTERVAL)
+                    except Exception as e:
+                        logger.error(
+                            f"定时任务 #{task.index} 推送到 {session} 失败: {e}"
+                        )
+                logger.info(
+                    f"排行榜定时任务 #{task.index} 完成，推送 {len(task.sessions)} 个会话"
+                )
+            except Exception as e:
+                logger.error(f"执行排行榜定时任务 #{task.index} 失败: {e}", exc_info=True)
+
+    async def _build_ranking_chains(self, ranking_data: list, mode: str) -> list:
+        """把排行榜数据预先做成消息链，多个会话可以复用同一批结果。
+
+        命令回复走 _send_ranking_results(event)，定时推送没有 event，
+        所以用 context.send_message(UMO, chain) 这条路径发送。
+        """
+        chains: list = []
+        is_r18 = mode in R18_RANKING_MODES
+        prepared = []
+
+        for i, artwork in enumerate(ranking_data, 1):
+            info_text = _format_artwork_info(artwork, index=i)
+            pid = str(artwork["id"])
+            img_dir = self.temp_dir / pid if self.temp_dir else None
+            existing = _sorted_images(img_dir) if img_dir else []
+            if existing:
+                first_img = existing[0]
+            else:
+                image_paths = await self._download_images(artwork, pid, 1)
+                first_img = image_paths[0] if image_paths else None
+            prepared.append((info_text, first_img))
+
+        if is_r18:
+            # R18 榜和手动命令一致：图片汇总成一个预览 PDF，文字集中发一条
+            pdf_paths = [
+                str(path.absolute()) for _, path in prepared if path is not None
+            ]
+            if pdf_paths:
+                pdf_path = await self._create_pdf(
+                    pdf_paths, f"{mode}_{date.today()}", preview=True
+                )
+                if pdf_path:
+                    chain = MessageChain()
+                    chain.chain = [File(file=str(pdf_path), name=pdf_path.name)]
+                    chains.append(chain)
+                else:
+                    chains.append(MessageChain().message("生成PDF失败"))
+            info_text = "作品信息：\n" + "\n\n".join(
+                info for info, _ in prepared
+            )
+            chains.append(MessageChain().message(info_text))
+        else:
+            for info_text, img_path in prepared:
+                chains.append(MessageChain().message(info_text))
+                if img_path:
+                    chains.append(
+                        MessageChain().file_image(str(img_path.absolute()))
+                    )
+                else:
+                    chains.append(MessageChain().message("图片下载失败"))
+
+        return chains
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("pid_rank_task")
+    async def ranking_task_command(self, event: AstrMessageEvent):
+        """查看定时任务，或手动触发一次用于调试（仅管理员）"""
+        parts = event.message_str.strip().split()
+        tasks = self._ranking_tasks
+
+        if len(parts) >= 3 and parts[1].lower() in ("run", "trigger"):
+            try:
+                index = int(parts[2])
+            except ValueError:
+                yield event.plain_result("序号必须是数字，例如 /pid_rank_task run 1")
+                return
+            task = next((item for item in tasks if item.index == index), None)
+            if task is None:
+                yield event.plain_result(
+                    f"没有找到第 {index} 条任务，当前共 {len(tasks)} 条有效任务"
+                )
+                return
+            yield event.plain_result(
+                f"正在手动触发第 {index} 条任务（{task.mode} / {task.cron}）…"
+            )
+            await self._run_ranking_schedule_task(task)
+            yield event.plain_result("触发完成，请查看目标会话")
+            return
+
+        if not tasks:
+            yield event.plain_result("未配置有效的排行榜定时任务。")
+            return
+
+        lines = [
+            f"共 {len(tasks)} 条定时任务（总开关："
+            f"{'开启' if self.enable_ranking_schedule else '关闭'}）："
+        ]
+        for task in tasks:
+            lines.append(
+                f"#{task.index} {task.mode} | {task.cron} | {task.count} 张 | "
+                f"{'启用' if task.enabled else '停用'} | {len(task.sessions)} 个会话"
+            )
+        lines.append("手动触发：/pid_rank_task run <序号>")
+        yield event.plain_result("\n".join(lines))
 
     @filter.command("puid")
     async def puid(self, event: AstrMessageEvent):
@@ -1814,7 +2089,9 @@ Pid2Pdf 插件使用说明：
 /删除订阅 <UID> - 取消订阅
 /刷新订阅 - 立即刷新一次订阅
 /清理缓存 - 立即按上限清理一次缓存
-/pid_config - 查看当前配置状态
+/pid_config - 查看当前配置状态（含当前会话 UMO）
+/pid_rank_task - 查看排行榜定时任务（仅管理员）
+/pid_rank_task run <序号> - 手动触发一条定时任务调试（仅管理员）
 
 排行榜类型：
 {mode_lines}
@@ -1850,6 +2127,7 @@ https://www.pixiv.net/users/12345678      -> 等同于 /订阅画师 12345678
                 cache_info = f"{used / 1024 / 1024:.1f}MB / {self.max_cache_size}MB"
             except Exception as e:
                 cache_info = f"读取失败({e})"
+        schedule_tasks = self._ranking_tasks
         config_info = f"""
 Pid2Pdf 插件配置状态：
 
@@ -1859,11 +2137,14 @@ Pixiv API状态: {'已登录' if self.papi and self.refresh_token else '未配�
 R18 过滤: {self.config.get('r18_mode', '过滤 R18')}
 AI 作品过滤: {self.config.get('ai_filter_mode', '显示 AI 作品')}
 缓存占用: {cache_info}
+排行榜定时推送: {'已启用' if self.enable_ranking_schedule else '未启用'}（{len(schedule_tasks)} 条有效任务）
+当前会话 UMO: {event.unified_msg_origin}
 
 如需配置，请在插件配置文件中设置：
 - refresh_token: 您的Pixiv refresh_token
 - proxy: 代理服务器地址（可选）
 - max_cache_size: 缓存上限（MB，0 表示不限制）
+- enable_ranking_schedule / ranking_schedule_tasks: 排行榜定时推送
         """
         yield event.plain_result(config_info.strip())
 
@@ -1876,6 +2157,19 @@ AI 作品过滤: {self.config.get('ai_filter_mode', '显示 AI 作品')}
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         self._cache_task = None
+        # 停掉排行榜定时推送，以及已经发出但还没结束的推送协程
+        schedule_task = self._ranking_schedule_task
+        if schedule_task is not None and not schedule_task.done():
+            schedule_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await schedule_task
+        self._ranking_schedule_task = None
+        for push_task in list(self._ranking_active_tasks):
+            if not push_task.done():
+                push_task.cancel()
+        if self._ranking_active_tasks:
+            await asyncio.gather(*list(self._ranking_active_tasks), return_exceptions=True)
+        self._ranking_active_tasks.clear()
         # initialize() 可能中途失败导致 sub_center 未创建，这里不能无条件访问
         if self.sub_center is not None:
             await self.sub_center.cleanup()

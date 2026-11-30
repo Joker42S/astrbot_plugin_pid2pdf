@@ -9,6 +9,7 @@
 - [x] R18内容过滤配置
 - [x] AI生成作品过滤配置
 - [x] 下载排行榜作品
+- [x] 按 cron 定时推送不同排行榜到指定会话（每个排行榜可配多条任务）
 - [x] 下载指定作者作品
 - [x] 简化版指令
 - [x] 配置代理
@@ -86,8 +87,14 @@ git clone https://github.com/Joker42S/astrbot_plugin_pid2pdf.git
 # 立即按上限清理一次缓存
 /清理缓存
 
-# 查看当前配置状态（含缓存占用）
+# 查看当前配置状态（含缓存占用、当前会话 UMO、定时任务列表）
 /pid_config
+
+# 查看已配置的排行榜定时任务（仅管理员）
+/pid_rank_task
+
+# 手动触发第 N 条定时任务，用于调试（仅管理员）
+/pid_rank_task run 1
 
 # 查看帮助信息
 /pid_help
@@ -191,6 +198,47 @@ https://www.pixiv.net/users/54891433       #等同于 /订阅画师 54891433
 | `max_update_limit` | int | 10 | 单次更新最多处理多少个画师 |
 | `max_cache_size` | int | 1024 | 缓存上限（**MB**），`0` 表示不限制 |
 | `easter_egg_list` | list | 4 项 | 彩蛋可选的排行榜 |
+| `enable_ranking_schedule` | bool | false | 是否启用排行榜定时推送 |
+| `ranking_schedule_tasks` | list | 1 条示例（禁用） | 排行榜定时任务列表，由管理员在面板配置 |
+
+### 排行榜定时推送
+
+管理员在插件配置中打开 `enable_ranking_schedule`，然后在 `ranking_schedule_tasks` 里添加任务。每条任务是一个对象：
+
+| 字段 | 说明 |
+| --- | --- |
+| `mode` | 排行榜类型（见上方列表）。**同一类型可以添加多条任务** |
+| `cron` | 5 字段 cron：`分 时 日 月 周` |
+| `count` | 每次推送前几名，范围 1-10 |
+| `sessions` | 目标会话的 UMO 列表，如 `qq:group:123456`；留空则不推送 |
+| `enabled` | 该条任务是否启用 |
+
+在群里发 `/pid_config` 可看到当前会话的 UMO，复制进 `sessions` 即可。例如每天 09:00 推送日榜给 A 群，每周一 20:00 推送周榜给 A、B 两个群：
+
+```json
+[
+  {
+    "mode": "day",
+    "cron": "0 9 * * *",
+    "count": 5,
+    "sessions": ["qq:group:111111"],
+    "enabled": true
+  },
+  {
+    "mode": "week",
+    "cron": "0 20 * * 1",
+    "count": 3,
+    "sessions": ["qq:group:111111", "qq:group:222222"],
+    "enabled": true
+  }
+]
+```
+
+cron 字段支持 `*`、定值、范围 `a-b`、枚举 `a,b`、步进 `*/n` 和 `a-b/n`；星期 `0` 与 `7` 都表示周日。配置在插件启动时读取一次，改完需要重启（重载插件）才生效。后台每 30 秒检查一次，同一任务同一分钟只触发一次。
+
+若事件循环被同步 API 调用占用，导致 cron 到点时检查循环没跑起来，恢复后会补扫最近 60 分钟内的分钟刻度：**每条任务只补发最近一次命中的推送**，避免停机后刷屏；超过 60 分钟的旧触发点不再补发。Pixiv 排行榜请求也已放到线程中执行并加锁串行，减少阻塞事件循环。
+
+R18 榜仍受 `r18_mode` 影响（`过滤 R18` 时会降级为日榜）。`/pid_rank_task` 用于查看任务或手动触发一次做调试，仅管理员可用。
 
 ### 缓存清理
 
@@ -210,6 +258,8 @@ https://www.pixiv.net/users/54891433       #等同于 /订阅画师 54891433
 ### 核心文件
 
 - `main.py` - 插件入口点和命令注册
+- `ranking_schedule.py` - 排行榜定时推送的 cron 解析与任务配置解析
+- `subscription.py` - 画师订阅数据与定时刷新
 - `_conf_schema.json` - 配置模式定义（用于 AstrBot 管理面板显示）
 - `requirements.txt` - 依赖库列表
 
