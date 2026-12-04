@@ -90,6 +90,19 @@ def _as_int(value: Any, default: int) -> int:
         return default
 
 
+def _as_float(value: Any, default: float, low: float, high: float) -> float:
+    """把配置项转成限定在 [low, high] 内的浮点数，非法值回退到 default。"""
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        logger.warning(f"配置项 {value!r} 不是合法数字，回退为 {default}")
+        return default
+    if result != result or result in (float("inf"), float("-inf")):
+        logger.warning(f"配置项 {value!r} 不是有限数字，回退为 {default}")
+        return default
+    return min(high, max(low, result))
+
+
 def _image_sort_key(path: Path) -> tuple:
     """按文件名里的数字排序，保证 image_2.jpg 排在 image_10.jpg 前面。"""
     match = re.search(r"(\d+)", path.stem)
@@ -100,14 +113,53 @@ def _sorted_images(directory: Path) -> List[Path]:
     """列出目录里的图片文件并按页码排序。
 
     直接用 iterdir() 拿到的是文件系统顺序，多图作品的发送顺序和预览图
-    都会错乱，所以这里统一排一次序。
+    都会错乱，所以这里统一排一次序。带 _blur 后缀的模糊预览图不是原图，
+    不能混进发送列表或 PDF 打包列表。
     """
     if not directory or not directory.exists():
         return []
     return sorted(
-        (p for p in directory.iterdir() if p.is_file()),
+        (
+            p for p in directory.iterdir()
+            if p.is_file() and not p.stem.endswith("_blur")
+        ),
         key=_image_sort_key,
     )
+
+
+def _blur_radius(size: tuple, intensity: float) -> float:
+    """按图片短边等比计算模糊半径。
+
+    基准：短边 500px 时半径 5px；图片越大半径越大，保证不同分辨率下
+    的视觉效果一致。再乘以管理员配置的模糊倍率。
+    """
+    width, height = size[:2]
+    short_side = min(width, height) if width > 0 and height > 0 else BLUR_BASE_SIZE
+    return max(
+        0.01,
+        BLUR_BASE_RADIUS * (short_side / BLUR_BASE_SIZE) * intensity,
+    )
+
+
+def _blur_signature(size: tuple, intensity: float) -> bytes:
+    """写进模糊图 JPEG 注释的参数标记，用于判断缓存是否需要重建。"""
+    return f"pid2pdf-blur:{_blur_radius(size, intensity):.3f}".encode("ascii")
+
+
+def _blur_image_sync(src: Path, dst: Path, intensity: float) -> int:
+    """生成轻度高斯模糊预览图（同步 CPU 操作，调用方需放到线程里）。"""
+    from PIL import Image as ImageP, ImageFilter
+
+    with ImageP.open(src) as img:
+        radius = _blur_radius(img.size, intensity)
+        blurred = img.convert("RGB").filter(ImageFilter.GaussianBlur(radius=radius))
+        blurred.save(
+            dst,
+            format="JPEG",
+            quality=90,
+            comment=_blur_signature(img.size, intensity),
+        )
+    return dst.stat().st_size
 
 
 def _is_ai_illust(illust: Any) -> bool:
@@ -302,6 +354,15 @@ CACHE_CHECK_INTERVAL_SECONDS = 300
 # 都落在窗口内，避免删掉正在使用的文件
 CACHE_MIN_AGE_SECONDS = 600
 
+# R18 走 PDF 通道时的首图模糊预览。基准：短边 500px 时半径 5px，
+# 图片更大时按短边等比例放大半径；blur_intensity 再乘一个倍率。
+BLUR_BASE_SIZE = 500
+BLUR_BASE_RADIUS = 5.0
+BLUR_INTENSITY_MIN = 0.1
+BLUR_INTENSITY_MAX = 10.0
+BLUR_INTENSITY_DEFAULT = 3.0
+BLUR_SUFFIX = "_blur"
+
 # 排行榜定时推送：每 30 秒检查一次 cron；同一会话相邻两条消息之间的间隔（秒）
 RANKING_SCHEDULE_TICK_SECONDS = 30
 RANKING_SCHEDULE_PUSH_INTERVAL = 1
@@ -476,7 +537,7 @@ def _cleanup_cache_sync(
     return stats
 
 
-@register("pid2pdf", "Joker42S", "根据Pixiv ID下载图片并保存为PDF发送", "1.0.7")
+@register("pid2pdf", "Joker42S", "根据Pixiv ID下载图片并保存为PDF发送", "1.1.0")
 class Pid2PdfPlugin(Star):
     def __init__(self, context: Context, config : dict):
         super().__init__(context)
@@ -515,6 +576,10 @@ class Pid2PdfPlugin(Star):
         self.egg_trigger_record_file = None
         # 缓存清理相关。max_cache_size 单位 MB，<=0 表示不限制。
         self.max_cache_size = 1024
+        # R18 模糊预览倍率：1 倍 = 短边 500px 时半径 5px，默认 3 倍，范围 0.1-10
+        self.blur_intensity = BLUR_INTENSITY_DEFAULT
+        # R18 模糊预览总开关，默认关闭
+        self.enable_blur_preview = False
         self._cache_task = None
         self._cache_wakeup = asyncio.Event()
         self._cache_bytes_since_check = 0
@@ -550,6 +615,17 @@ class Pid2PdfPlugin(Star):
             self.max_update_limit = max(1, _as_int(self.config.get("max_update_limit", 10), 10))
             # 缓存上限，单位 MB，0 表示不限制
             self.max_cache_size = max(0, _as_int(self.config.get("max_cache_size", 1024), 1024))
+            # R18 模糊预览开关，默认关闭
+            self.enable_blur_preview = _as_bool(
+                self.config.get("enable_blur_preview", False)
+            )
+            # R18 模糊强度倍率，0.1 - 10
+            self.blur_intensity = _as_float(
+                self.config.get("blur_intensity", BLUR_INTENSITY_DEFAULT),
+                BLUR_INTENSITY_DEFAULT,
+                BLUR_INTENSITY_MIN,
+                BLUR_INTENSITY_MAX,
+            )
 
             # 设置代理（如果配置了）
             _REQUESTS_KWARGS: dict[str, Any] = {
@@ -737,6 +813,10 @@ class Pid2PdfPlugin(Star):
                     )
                 else:
                     yield event.plain_result(f"#PID: {pid}\n（本次使用本地缓存）")
+                # R18 作品走 PDF 通道：先发一张轻度模糊的首图预览
+                if artwork_info and _is_r18_artwork(artwork_info.get("tags")):
+                    async for result in self._yield_blur_preview(event, artwork_info, pid):
+                        yield result
                 async for result in self._send_pdf(event, pdf_path, pid):
                     yield result
                 return
@@ -773,6 +853,11 @@ class Pid2PdfPlugin(Star):
             if not pdf_path:
                 yield event.plain_result(f"生成PDF失败")
                 return
+
+            # R18 作品走 PDF 通道：先发一张轻度模糊的首图预览
+            if _is_r18_artwork(artwork_info.get("tags")):
+                async for result in self._yield_blur_preview(event, artwork_info, pid):
+                    yield result
 
             # 发送PDF文件
             async for result in self._send_pdf(event, pdf_path, pid):
@@ -1002,6 +1087,57 @@ class Pid2PdfPlugin(Star):
             logger.error(f"生成PDF失败: {e}")
             return None
 
+    async def _get_blur_preview(self, image_path: Path) -> Path | None:
+        """生成（或复用）首图的模糊预览，文件名带 _blur 后缀用于缓存。"""
+        if not self.enable_blur_preview or not image_path:
+            return None
+        blur_path = image_path.with_name(f"{image_path.stem}{BLUR_SUFFIX}.jpg")
+        if blur_path.exists():
+            # 缓存里的模糊半径是按当时图片尺寸和倍率算出来的。配置改过、
+            # 原图被替换（尺寸不同）或旧版本没有参数标记时都要重建。
+            try:
+                from PIL import Image as ImageP
+
+                with ImageP.open(image_path) as src_img:
+                    expected = _blur_signature(src_img.size, self.blur_intensity)
+                with ImageP.open(blur_path) as blur_img:
+                    actual = blur_img.info.get("comment")
+                if actual == expected:
+                    _touch(image_path.parent)
+                    return blur_path
+            except Exception as e:
+                logger.debug(f"模糊预览缓存校验失败，将重新生成: {e}")
+        try:
+            with self._busy(image_path.parent.name, blur_path.stem):
+                size = await asyncio.to_thread(
+                    _blur_image_sync, image_path, blur_path, self.blur_intensity
+                )
+            _touch(image_path.parent)
+            self._note_cache_growth(size or 0)
+            return blur_path
+        except Exception as e:
+            logger.error(f"生成模糊预览图失败: {e}")
+            return None
+
+    async def _yield_blur_preview(self, event, artwork_info: dict, pid: str):
+        """/pid2pdf 发送 R18 PDF 前，先发一张轻度模糊的首图预览。"""
+        if not self.enable_blur_preview:
+            return
+        try:
+            img_dir = self.temp_dir / pid if self.temp_dir else None
+            images = _sorted_images(img_dir) if img_dir else []
+            if not images and artwork_info:
+                images = await self._download_images(artwork_info, pid, 1)
+            if not images:
+                return
+            blur_path = await self._get_blur_preview(images[0])
+            if blur_path:
+                yield event.chain_result(
+                    [Image.fromFileSystem(str(blur_path.absolute()))]
+                )
+        except Exception as e:
+            logger.error(f"发送模糊预览图失败: {e}")
+
     async def _send_pdf(self, event: AstrMessageEvent, pdf_path: Path, pid: str):
         """发送PDF文件给用户"""
         try:
@@ -1230,6 +1366,7 @@ class Pid2PdfPlugin(Star):
         """发送排行榜结果"""
         try:
             pdf_img_paths = []
+            blur_img_paths = []  # R18 汇总 PDF 用的首图模糊预览
             combined_infos = ["作品信息：\n"]
             is_r18 = mode in R18_RANKING_MODES
             for i, artwork in enumerate(ranking_data, 1):
@@ -1251,7 +1388,8 @@ class Pid2PdfPlugin(Star):
                         # 发送已有的第一页（排序过，image_0 才是第一页）
                         first_img = existing_imgs[0]
                         if is_r18:
-                            pdf_img_paths.append(str(first_img.absolute()))
+                            pdf_img_paths.append(first_img.absolute())
+                            blur_img_paths.append(first_img.absolute())
                         else:
                             yield event.chain_result([Image.fromFileSystem(str(first_img.absolute()))])
                     else:
@@ -1259,7 +1397,8 @@ class Pid2PdfPlugin(Star):
                         image_paths = await self._download_images(artwork, pid, 1)
                         if image_paths:
                             if is_r18:
-                                pdf_img_paths.append(str(image_paths[0].absolute()))
+                                pdf_img_paths.append(image_paths[0].absolute())
+                                blur_img_paths.append(image_paths[0].absolute())
                             else:
                                 yield event.chain_result([Image.fromFileSystem(str(image_paths[0].absolute()))])
                         else:
@@ -1271,6 +1410,25 @@ class Pid2PdfPlugin(Star):
                 # 添加分隔
                 # if i < len(ranking_data):
                 #     yield event.plain_result("---")
+            # R18 排行榜：所有作品的首图模糊预览合成一个转发消息，先发再发 PDF
+            if is_r18 and blur_img_paths:
+                blur_components = []
+                for img_path in blur_img_paths:
+                    blur_path = await self._get_blur_preview(img_path)
+                    if blur_path:
+                        blur_components.append(
+                            Image.fromFileSystem(str(blur_path.absolute()))
+                        )
+                if blur_components:
+                    yield event.chain_result(
+                        [
+                            Node(
+                                uin=event.get_self_id(),
+                                name="AstrBot",
+                                content=blur_components,
+                            )
+                        ]
+                    )
             if len(pdf_img_paths) > 0:
                 pdf_name = f"{mode}_{date.today()}"
                 # 排行榜每个作品只取第一张，天然是预览集合，按预览命名
@@ -1456,6 +1614,23 @@ class Pid2PdfPlugin(Star):
             prepared.append((info_text, first_img))
 
         if is_r18:
+            # 所有作品的首图模糊预览合成一个转发消息，先发再发 PDF。
+            # 定时推送没有 event，Node 的 uin 用 0（OneBot 合并转发可接受）。
+            blur_components = []
+            for _, path in prepared:
+                if path is None:
+                    continue
+                blur_path = await self._get_blur_preview(path)
+                if blur_path:
+                    blur_components.append(
+                        Image.fromFileSystem(str(blur_path.absolute()))
+                    )
+            if blur_components:
+                chain = MessageChain()
+                chain.chain = [
+                    Node(uin="0", name="AstrBot", content=blur_components)
+                ]
+                chains.append(chain)
             # R18 榜和手动命令一致：图片汇总成一个预览 PDF，文字集中发一条
             pdf_paths = [
                 str(path.absolute()) for _, path in prepared if path is not None
@@ -1986,6 +2161,17 @@ class Pid2PdfPlugin(Star):
                         else:
                             img_msg_chain = MessageChain()
                             if is_r18_r18g:
+                                # R18 走 PDF 通道：先发一张轻度模糊的首图预览
+                                blur_path = await self._get_blur_preview(image_paths[0])
+                                if blur_path:
+                                    blur_msg = MessageChain().file_image(
+                                        str(blur_path.absolute())
+                                    )
+                                    for group_id in sub_groups:
+                                        try:
+                                            await self.context.send_message(group_id, blur_msg)
+                                        except Exception as e:
+                                            logger.error(f"发送订阅模糊预览失败: {e}")
                                 # 生成PDF。订阅最多只下 10 张，没下全就按预览命名，
                                 # 免得 /pid2pdf 把它当成完整缓存直接发出去
                                 preview = _is_partial(artwork_info, image_paths)
@@ -2137,6 +2323,7 @@ Pixiv API状态: {'已登录' if self.papi and self.refresh_token else '未配�
 R18 过滤: {self.config.get('r18_mode', '过滤 R18')}
 AI 作品过滤: {self.config.get('ai_filter_mode', '显示 AI 作品')}
 缓存占用: {cache_info}
+R18 模糊预览: {'已启用' if self.enable_blur_preview else '未启用'}（强度 {self.blur_intensity:g} 倍）
 排行榜定时推送: {'已启用' if self.enable_ranking_schedule else '未启用'}（{len(schedule_tasks)} 条有效任务）
 当前会话 UMO: {event.unified_msg_origin}
 
@@ -2144,6 +2331,7 @@ AI 作品过滤: {self.config.get('ai_filter_mode', '显示 AI 作品')}
 - refresh_token: 您的Pixiv refresh_token
 - proxy: 代理服务器地址（可选）
 - max_cache_size: 缓存上限（MB，0 表示不限制）
+- enable_blur_preview / blur_intensity: R18 模糊预览开关与强度倍率（0.1 - 10，默认 3）
 - enable_ranking_schedule / ranking_schedule_tasks: 排行榜定时推送
         """
         yield event.plain_result(config_info.strip())
